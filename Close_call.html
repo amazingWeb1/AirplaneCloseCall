@@ -1,0 +1,251 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sky Crossing Prototype</title>
+<style>
+  body { font: 16px system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 12px; }
+  #log { max-height: 40vh; overflow:auto; border:1px solid #ccc; padding:8px; border-radius:8px }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; background:#eee; margin-right:6px }
+  canvas { width:100%; height:320px; border:1px solid #ddd; border-radius:8px }
+  button { padding:10px 14px; border-radius:8px; border:1px solid #ccc; background:#fafafa }
+  small.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color:#666 }
+</style>
+<h1>Sky Crossing (60s lookahead)</h1>
+<div>
+  <span class="pill" id="status">idle</span>
+  <span class="pill">θ<th> = 0.5°</span>
+  <span class="pill">el_min = 5°</span>
+  <span class="pill">range ≤ 15 mi</span>
+  <button id="start">Start</button>
+</div>
+<canvas id="sky" width="420" height="320"></canvas>
+<div><small class="mono">Scope: azimuth (angle) vs range (radius). Rings at 5, 10, 15 miles.</small></div>
+<div id="log"></div>
+
+<script>
+// ---------- small math kit ----------
+const d2r = Math.PI/180, r2d = 180/Math.PI;
+const M_PER_MI = 1609.344, FT_PER_M = 3.28084;
+function llaToEcef(lat, lon, alt=0){
+  const a=6378137, e2=6.69437999014e-3;
+  const s = Math.sin(lat*d2r), c = Math.cos(lat*d2r);
+  const N = a/Math.sqrt(1 - e2*s*s);
+  const x = (N+alt)*c*Math.cos(lon*d2r);
+  const y = (N+alt)*c*Math.sin(lon*d2r);
+  const z = (N*(1-e2)+alt)*s;
+  return [x,y,z];
+}
+function ecefToEnu(x,y,z, lat0,lon0, alt0){
+  const [x0,y0,z0]=llaToEcef(lat0,lon0,alt0);
+  const dx=x-x0, dy=y-y0, dz=z-z0;
+  const sL=Math.sin(lon0*d2r), cL=Math.cos(lon0*d2r);
+  const sB=Math.sin(lat0*d2r), cB=Math.cos(lat0*d2r);
+  const t = [
+    [-sL,              cL,             0],
+    [-sB*cL,          -sB*sL,          cB],
+    [ cB*cL,           cB*sL,          sB]
+  ];
+  const e = t[0][0]*dx + t[0][1]*dy + t[0][2]*dz;
+  const n = t[1][0]*dx + t[1][1]*dy + t[1][2]*dz;
+  const u = t[2][0]*dx + t[2][1]*dy + t[2][2]*dz;
+  return [e,n,u];
+}
+function norm(v){ return Math.hypot(v[0],v[1],v[2]); }
+function add(a,b){ return [a[0]+b[0], a[1]+b[1], a[2]+b[2]]; }
+function scale(a,s){ return [a[0]*s, a[1]*s, a[2]*s]; }
+function dot(a,b){ return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; }
+function unit(a){ const n=norm(a); return n? [a[0]/n,a[1]/n,a[2]/n]:[0,0,0]; }
+function azElFromEnu(enu){
+  const [e,n,u]=enu, az = (Math.atan2(e,n)*r2d+360)%360;
+  const el = Math.atan2(u, Math.hypot(e,n))*r2d;
+  return [az,el];
+}
+function enuVelocityFromTrackSpeedVr(trackDeg, speed_ms, vr_ms){
+  const t = trackDeg*d2r;
+  const en = [Math.sin(t)*speed_ms, Math.cos(t)*speed_ms]; // e,n
+  return [en[0], en[1], vr_ms||0];
+}
+
+// ---------- thresholds (updated) ----------
+const THETA_DEG = 0.5;     // angular closeness threshold
+const EL_MIN = 5;          // min elevation to consider
+const LOOKAHEAD=60;        // seconds
+const DT=1.0;              // step seconds
+const MAX_R = 15 * M_PER_MI; // *** 15 miles hard cap ***
+
+let me = {lat:null, lon:null, alt:0};
+let lastAlertKey = new Map();
+
+async function fetchStates(lat,lon){
+  // bbox tight-ish; 1° is fine since we hard-cap at 15 mi anyway
+  const d = 1.0;
+  const url = `https://opensky-network.org/api/states/all?lamin=${lat-d}&lomin=${lon-d}&lamax=${lat+d}&lomax=${lon+d}`;
+  const r = await fetch(url);
+  if(!r.ok) throw new Error('OpenSky fetch failed');
+  const j = await r.json();
+  return (j.states||[]).map(s => ({
+    icao: s[0],
+    callsign: (s[1]||'').trim(),
+    lat: s[6], lon: s[5], baro_alt: s[7],
+    geo_alt: s[13],
+    vel: s[9], track: s[10], vr: s[11],
+    last_pos: s[3]
+  })).filter(a => a.lat!==null && a.lon!==null);
+}
+
+function buildLocalState(a){
+  const alt_m = (a.geo_alt ?? a.baro_alt ?? 0);
+  const ecef = llaToEcef(a.lat, a.lon, alt_m);
+  const enu = ecefToEnu(ecef[0],ecef[1],ecef[2], me.lat,me.lon, me.alt);
+  const v_enu = enuVelocityFromTrackSpeedVr(a.track||0, a.vel||0, a.vr||0);
+  const alt_ft = alt_m * FT_PER_M;
+  const FL = Math.round(alt_ft/100); // show FL even at low levels for simplicity
+  return { id: a.icao, label: (a.callsign||a.icao)||'', p: enu, v: v_enu, alt_ft, FL };
+}
+
+function crossingAlerts(localStates){
+  // cull: within 15 mi and above horizon now
+  const cand = localStates.filter(s=>{
+    const r = norm(s.p);
+    const [,el] = azElFromEnu(s.p);
+    return r <= MAX_R && el>0;
+  });
+
+  // bins by azimuth (5°) to reduce O(n^2)
+  const bins = new Map();
+  for(const s of cand){
+    const [az,] = azElFromEnu(s.p);
+    const b = Math.floor(az/5);
+    if(!bins.has(b)) bins.set(b,[]);
+    bins.get(b).push(s);
+  }
+  const neighbors = (b)=>[b-1,b,b+1].map(x=>((x%72)+72)%72);
+  const pairs = new Set();
+  for(const [b,list] of bins){
+    for(const nb of neighbors(b)){
+      const L = bins.get(nb)||[];
+      for(const i of list) for(const j of L){
+        if(i.id>=j.id) continue;
+        pairs.add(i.id+'|'+j.id);
+      }
+    }
+  }
+
+  const index = new Map(cand.map(s=>[s.id,s]));
+  const results = [];
+  for(const key of pairs){
+    const [iId,jId] = key.split('|');
+    const i=index.get(iId), j=index.get(jId);
+    if(!i||!j) continue;
+    let bestTheta=1e9, bestT=0, bestElev=0;
+    for(let t=0; t<=LOOKAHEAD; t+=DT){
+      const ri = add(i.p, scale(i.v,t));
+      const rj = add(j.p, scale(j.v,t));
+      // Also enforce range cap during prediction:
+      if(norm(ri)>MAX_R || norm(rj)>MAX_R) continue;
+      const ui = unit(ri), uj = unit(rj);
+      const theta = Math.acos(Math.min(1,Math.max(-1, dot(ui,uj))))*r2d;
+      const eli = Math.atan2(ui[2], Math.hypot(ui[0],ui[1]))*r2d;
+      const elj = Math.atan2(uj[2], Math.hypot(uj[0],uj[1]))*r2d;
+      if(eli<EL_MIN || elj<EL_MIN) continue;
+      if(theta<bestTheta){ bestTheta=theta; bestT=t; bestElev=(eli+elj)/2; }
+    }
+    if(bestTheta < THETA_DEG){
+      results.push({i: i.label, j: j.label, t: bestT, theta: bestTheta, elev: bestElev, key});
+    }
+  }
+  results.sort((a,b)=> a.theta-b.theta || a.t-b.t || b.elev-a.elev);
+  return results;
+}
+
+// ---------- drawing & UI (range scope) ----------
+const sky = document.getElementById('sky');
+const ctx = sky.getContext('2d');
+
+function drawScopeBase(){
+  const W=sky.width, H=sky.height, cx=W/2, cy=H/2, R=Math.min(W,H)/2-12;
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle = '#000';
+  ctx.beginPath(); ctx.arc(cx,cy,R,0,2*Math.PI); ctx.stroke();
+  // range rings: 5, 10, 15 mi
+  [5,10,15].forEach(mi=>{
+    const r = R*(mi/15);
+    ctx.beginPath(); ctx.arc(cx,cy,r,0,2*Math.PI); ctx.stroke();
+    ctx.fillText(`${mi} mi`, cx + r - 24, cy - 6);
+  });
+  // azimuth ticks N/E/S/W
+  [['N',0],['E',90],['S',180],['W',270]].forEach(([lbl,deg])=>{
+    const a=deg*d2r, r=R+10;
+    const x=cx + r*Math.sin(a), y=cy - r*Math.cos(a);
+    ctx.fillText(lbl, x-4, y+4);
+  });
+  // center dot
+  ctx.beginPath(); ctx.arc(cx,cy,2,0,2*Math.PI); ctx.fill();
+  return {cx,cy,R};
+}
+
+function drawPlanes(localStates){
+  const {cx,cy,R} = drawScopeBase();
+  for(const s of localStates){
+    const r_m = Math.min(norm(s.p), MAX_R);
+    const [az, el] = azElFromEnu(s.p);
+    if(el<=0) continue; // below horizon
+    const r_px = R*(r_m / MAX_R);
+    const ang = az*d2r;
+    const x = cx + r_px*Math.sin(ang), y = cy - r_px*Math.cos(ang);
+    // dot
+    ctx.beginPath(); ctx.arc(x,y,3,0,2*Math.PI); ctx.fill();
+    // label: CALLSIGN FLxxx (and optional el° small)
+    const flTxt = `FL${String(s.FL).padStart(3,'0')}`;
+    const label = `${s.label || s.id} ${flTxt}`;
+    ctx.fillText(label, x+6, y-6);
+  }
+}
+
+const log = document.getElementById('log');
+function pushLog(msg){ const p=document.createElement('div'); p.textContent=msg; log.prepend(p); }
+
+async function tick(){
+  document.getElementById('status').textContent = 'fetching...';
+  let states = [];
+  try{
+    states = await fetchStates(me.lat, me.lon);
+    document.getElementById('status').textContent = `planes: ${states.length}`;
+  }catch(e){
+    document.getElementById('status').textContent = 'fetch failed';
+    pushLog('⚠️ OpenSky fetch failed (rate limit?). Retrying…');
+  }
+  const locals = states.map(buildLocalState)
+    // extra cull in case: within 15 mi AND above horizon
+    .filter(s => norm(s.p) <= MAX_R && azElFromEnu(s.p)[1] > 0);
+
+  drawPlanes(locals);
+  const alerts = crossingAlerts(locals);
+  for(const a of alerts){
+    const seen = lastAlertKey.get(a.key);
+    if(!seen || (Date.now()-seen)>120000){ // debounce 2 min
+      lastAlertKey.set(a.key, Date.now());
+      const s = `✈️ Crossing in ${Math.round(a.t)}s at ~${a.elev.toFixed(0)}°: ${a.i} × ${a.j} (θ≈${a.theta.toFixed(2)}°)`;
+      pushLog(s);
+      if(window.Notification && Notification.permission==='granted'){
+        new Notification('Sky crossing', { body: s });
+      }
+    }
+  }
+}
+
+document.getElementById('start').onclick = async ()=>{
+  if('Notification' in window && Notification.permission!=='granted'){
+    try{ await Notification.requestPermission(); }catch{}
+  }
+  navigator.geolocation.getCurrentPosition(pos=>{
+    me.lat = pos.coords.latitude;
+    me.lon = pos.coords.longitude;
+    me.alt = pos.coords.altitude || 0;
+    pushLog(`📍 Using location ${me.lat.toFixed(5)}, ${me.lon.toFixed(5)} (range ≤ 15 mi)`);
+    tick();
+    setInterval(tick, 5000); // poll every 5s
+  }, err=>{
+    pushLog('Need location permission to run.');
+  }, { enableHighAccuracy:true });
+};
+</script>
